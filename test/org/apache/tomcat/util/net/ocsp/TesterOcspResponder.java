@@ -17,10 +17,14 @@
 package org.apache.tomcat.util.net.ocsp;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.Reader;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -29,6 +33,12 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.Assert;
 
+import org.apache.catalina.Context;
+import org.apache.catalina.LifecycleException;
+import org.apache.catalina.Wrapper;
+import org.apache.catalina.connector.Connector;
+import org.apache.catalina.startup.ExpandWar;
+import org.apache.catalina.startup.Tomcat;
 import org.apache.tomcat.util.net.TesterSupport;
 
 /*
@@ -38,6 +48,9 @@ import org.apache.tomcat.util.net.TesterSupport;
  * There is a command line option to redirect stdout (which could be redirected to /dev/null), but there is no option to
  * redirect stderr. Therefore, this class uses a couple of dedicated threads to read stdout and stderr. By default, the
  * output is ignored, but it can be dumped to Java's stdout/stderr if required for debugging purposes.
+ *
+ * The OpenSSL ocsp tool can't be configured to return error responses. If a fixed response is configured, an embedded
+ * Tomcat instance hosting TesterOcspResponderServlet is used instead of the OpenSSL ocsp tool.
  */
 public class TesterOcspResponder {
 
@@ -47,9 +60,23 @@ public class TesterOcspResponder {
 
     private Process p;
 
+    private OcspResponse fixedResponse;
+
+    private File catalinaBase;
+    private Tomcat ocspResponder;
+
+    public void setFixedResponse(OcspResponse fixedResponse) {
+        this.fixedResponse = fixedResponse;
+    }
+
     public void start() throws IOException {
-        if (p != null) {
+        if (p != null || ocspResponder != null) {
             throw new IllegalStateException("Already started");
+        }
+
+        if (fixedResponse != null) {
+            startFixedResponder();
+            return;
         }
 
         String openSSLPath = System.getProperty("tomcat.test.openssl.path");
@@ -87,7 +114,57 @@ public class TesterOcspResponder {
         Assert.assertTrue(p.isAlive());
     }
 
+    private void startFixedResponder() throws IOException {
+        ocspResponder = new Tomcat();
+
+        Connector connector = new Connector("HTTP/1.1");
+        connector.setPort(8888);
+        connector.setThrowOnFailure(true);
+        // JSSE uses GET requests with the base64 encoded OCSP request in the path
+        connector.setEncodedSolidusHandling("passthrough");
+        ocspResponder.getService().addConnector(connector);
+
+        // Create a temporary directory structure for the OCSP responder
+        File tempBase = new File(System.getProperty("tomcat.test.temp", "output/tmp"));
+        if (!tempBase.mkdirs() && !tempBase.isDirectory()) {
+            throw new IllegalStateException("Unable to create tempBase");
+        }
+
+        // Create and configure CATALINA_BASE
+        Path tempBasePath = FileSystems.getDefault().getPath(tempBase.getAbsolutePath());
+        catalinaBase = Files.createTempDirectory(tempBasePath, "ocsp").toFile();
+        if (!catalinaBase.isDirectory()) {
+            throw new IllegalStateException("Unable to create CATALINA_BASE for OCSP responder");
+        }
+        ocspResponder.setBaseDir(catalinaBase.getAbsolutePath());
+
+        // Create and configure a web apps directory
+        File appBase = new File(catalinaBase, "webapps");
+        if (!appBase.exists() && !appBase.mkdir()) {
+            throw new IllegalStateException("Unable to create appBase for OCSP responder");
+        }
+        ocspResponder.getHost().setAppBase(appBase.getAbsolutePath());
+
+        // Configure the ROOT web application
+        // No file system docBase required
+        Context ctx = ocspResponder.addContext("", null);
+        Wrapper w = Tomcat.addServlet(ctx, "responder", new TesterOcspResponderServlet());
+        ctx.addServletMappingDecoded("/", "responder");
+        w.addInitParameter(TesterOcspResponderServlet.INIT_FIXED_RESPONSE, fixedResponse.toString());
+
+        // Start the responder
+        try {
+            ocspResponder.start();
+        } catch (LifecycleException e) {
+            throw new IOException(e);
+        }
+    }
+
     public void stop() {
+        if (ocspResponder != null) {
+            stopFixedResponder();
+            return;
+        }
         if (p == null) {
             throw new IllegalStateException("Not started");
         }
@@ -99,6 +176,27 @@ public class TesterOcspResponder {
             }
         } catch (InterruptedException e) {
             throw new IllegalStateException("Interrupted while waiting to stop", e);
+        }
+    }
+
+
+    private void stopFixedResponder() {
+        try {
+            ocspResponder.stop();
+        } catch (LifecycleException e) {
+            // Good enough for testing
+            e.printStackTrace();
+        }
+        try {
+            ocspResponder.destroy();
+        } catch (LifecycleException e) {
+            // Good enough for testing
+            e.printStackTrace();
+        }
+        ocspResponder = null;
+        if (catalinaBase != null) {
+            ExpandWar.deleteDir(catalinaBase);
+            catalinaBase = null;
         }
     }
 
@@ -121,5 +219,15 @@ public class TesterOcspResponder {
             }
 
         }).start();
+    }
+
+
+    /*
+     * Fixed responses supported by TesterOcspResponderServlet.
+     */
+    public enum OcspResponse {
+        TRY_LATER,
+        INTERNAL_ERROR,
+        UNAUTHORIZED
     }
 }
